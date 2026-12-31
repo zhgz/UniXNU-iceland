@@ -113,7 +113,7 @@ index 944407c..0eccecb 100644
  const struct page_table_attr pmap_pt_attr_16k = {
  	.pta_level_info = pmap_table_level_info_16k,
  	.pta_root_level = PMAP_TT_L1_LEVEL,
-@@ -2283,7 +2354,11 @@ pmap_bootstrap(
+@@ -2319,7 +2390,11 @@ pmap_bootstrap(
  	 *	Initialize the kernel pmap.
  	 */
  #if ARM_PARAMETERIZED_PMAP
@@ -123,9 +123,9 @@ index 944407c..0eccecb 100644
  	kernel_pmap->pmap_pt_attr = native_pt_attr;
 +#endif
  #endif /* ARM_PARAMETERIZED_PMAP */
- #if HAS_APPLE_PAC
- 	kernel_pmap->disable_jop = 0;
-@@ -8066,6 +8141,10 @@ pmap_switch_user_ttb(pmap_t pmap, pmap_cpu_data_t *cpu_data_ptr)
+ #if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
+ 	kernel_pmap->pmap_pt_attr = &bcm2837_16k_kernel_pt_attr;
+@@ -8105,6 +8180,10 @@ pmap_switch_user_ttb(pmap_t pmap, pmap_cpu_data_t *cpu_data_ptr)
  	if ((pmap != kernel_pmap) && (pmap_get_pt_attr(pmap)->pta_tcr_value != get_tcr())) {
  		set_tcr(pmap_get_pt_attr(pmap)->pta_tcr_value);
  	}

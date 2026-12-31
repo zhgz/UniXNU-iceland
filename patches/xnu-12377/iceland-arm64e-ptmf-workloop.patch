@@ -1,5 +1,5 @@
 diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
-index cd18d0d..1e622ec 100644
+index cd18d0d..141db25 100644
 --- a/iokit/Kernel/IOServicePM.cpp
 +++ b/iokit/Kernel/IOServicePM.cpp
 @@ -507,12 +507,16 @@ IOService::PMinit( void )
@@ -37,9 +37,7 @@ index cd18d0d..1e622ec 100644
  			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
  				PM_LOCK();
  				fInterestedDrivers->appendNewInformee(powerDriver);
-@@ -2912,8 +2920,14 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
- 	// Factor in the temporary power desires.
- 
+@@ -2914,6 +2922,12 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
  	newPowerState = StateMax(newPowerState, localClamp);
  	newPowerState = StateMax(newPowerState, fTempClampPowerState);
  
@@ -53,12 +51,12 @@ index cd18d0d..1e622ec 100644
  
  	newPowerState = StateMin(newPowerState, fOverrideMaxPowerState);
 diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
-index 1d93f46..da9e221 100644
+index a050a19..f48b665 100644
 --- a/iokit/Kernel/IOWorkLoop.cpp
 +++ b/iokit/Kernel/IOWorkLoop.cpp
-@@ -707,6 +707,14 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
- 	} else if (IOEventSource::kActive & inEventSource->flags) {
+@@ -712,6 +712,14 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
  		result = true;
+ #endif
  	} else if (controlG) {
 +#if !__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_calls)
 +		/* Without __builtin_load_member_function_pointer on arm64e ptrauth, OSMemberFunctionCast
@@ -71,7 +69,7 @@ index 1d93f46..da9e221 100644
  		void *  ptr1;
  		void *  ptr2;
  
-@@ -716,6 +724,7 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+@@ -721,6 +729,7 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
  		if (ptr1 == ptr2) {
  			result = false;
  		}

@@ -9,9 +9,10 @@ description = "OnePlus Pad 3 Pro (OPD2513 / OP6547L1, SM8850P, 16 GB RAM, 3392x2
 kit = "iceland"
 
 [userdata]
-# Dedicated non-overlapping 300.000 GiB UniXNU partition (sda20 "unixnu", merged 155 GiB WinData sda21 back into unixnu).
-first_lba = 45801216
-last_lba = 124444415
+# This tablet's dedicated non-overlapping unixnu partition (sda20, 512 GiB SKU), read from the live GPT:
+# LBA 21222124..124444666 at 4096 bytes per sector (422,799,536,128 bytes, ~393.7 GiB).
+first_lba = 21222124
+last_lba = 124444666
 lba_bytes = 4096
 
 [components]

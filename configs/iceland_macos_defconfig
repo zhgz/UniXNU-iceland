@@ -23,8 +23,9 @@ CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
-# Bound to first-install APFS Data seed (inputs/data.dbr, sha256 9fba507ce30d7054...)
-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="0D5A03BA-A045-4978-B6C0-F38FEBD8EC96"
+# Bound to this installation's APFS Data volume UUID (the Data volume already on the tablet's unixnu store;
+# the rebuild's Data seed is created with --volume-uuid 6701954F-45F6-4998-9565-CAC274D2D6B5)
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="6701954F-45F6-4998-9565-CAC274D2D6B5"
 # Phase 6: 3392x2400 GOP NativeLegacyDisplay + AppleKeyStoreState + SoftwareAES
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 # Phase 7: Pure UniXNU Adreno 840 GPU/Metal (NativeMetal)

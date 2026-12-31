@@ -1,0 +1,405 @@
+name: OPD2513 v0.31 rebuild (macOS 27.3)
+
+# Rebuilds the OPD2513 boot image from the upstream v0.31 baseline (UniXNU-iceland @ c98200f)
+# with the reviewed board fixes:
+#   - live GPT window for the unixnu partition (21222124..124444666, 4096 B LBAs)
+#   - VM16K kept: CONFIG_XNU_ARM64_16K_PAGES=n + iceland-vm16k.patch + -DICELAND_VM16K=1
+#   - Data volume UUID 6701954F-45F6-4998-9565-CAC274D2D6B5 (128 GiB seed, no data-reset)
+#   - pinned NativeMetal 5620c196 (iceland/a840-main) with the release-hardening adaptations
+# No legacy cloud-run repository or artifact is used.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - opd2513-rebuild-v031
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opd2513-rebuild-v031-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_UNIQUE_CHIP_ID: "0f091303"
+  UNIXNU_LAB_USER: unixnu
+  UNIXNU_LAB_PASSWORD: unixnu
+  UNIXNU_IPSW_JOBS: "16"
+  CORE_REF: 484b8a6c688ff05271750ee98a81ebfb4a422453
+  SHENG_REF: d08f67e108e3a123ad42b42c308fbc417da20951
+  UEFI_REF: 4972f097dbd28a88a7480f5cb3e0f20e0a7c6c4d
+  NATIVEMETAL_REF: 5620c1960cfd2d2fb6588a87cbf409ea61e52134
+  SOC_REF: 01dc053d5bc4a8590b4f66a65761bbb998de8066
+  DATA_VOLUME_UUID: 6701954F-45F6-4998-9565-CAC274D2D6B5
+  FIRMWARE_BASE: https://raw.githubusercontent.com/shenxuanyu12345679-dev/opd2513-unixnu-cloud/3c643e71e28e48c4d4a12d0aabd748528247a0fb/inputs
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check out board branch
+        uses: actions/checkout@v4
+        with:
+          path: board-src
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            for d in $(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V -r); do
+              if [ -d "$d/Contents/Developer" ]; then XCODE_DEV="$d/Contents/Developer"; break; fi
+            done
+          fi
+          if [ -z "$XCODE_DEV" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "::error::No usable Xcode found under /Applications"; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          "$XCODE_DEV/usr/bin/xcodebuild" -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun -f clang
+
+      - name: Install host tools and Rust 1.98.0
+        run: |
+          set -euo pipefail
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang rustup blacktop/tap/ipsw
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+            echo "/opt/homebrew/opt/llvm@22/bin"
+            echo "/opt/homebrew/opt/llvm/bin"
+            echo "/opt/homebrew/opt/lld@22/bin"
+          } >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm@22/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup default 1.98.0
+          rustc --version
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          toolchain = Path(os.environ['RUNNER_TEMP']) / 'uefi-toolchain'
+          toolchain.mkdir(parents=True, exist_ok=True)
+          for name in ('clang', 'llvm-lib', 'llvm-rc', 'lld-link'):
+              package = 'lld@22' if name == 'lld-link' else 'llvm@22'
+              link = Path('/opt/homebrew/opt') / package / 'bin' / name
+              target = toolchain / name
+              if not link.exists():
+                  raise SystemExit(f'missing {link}')
+              if target.exists() or target.is_symlink():
+                  target.unlink()
+              target.symlink_to(link)
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write(f'CLANG_BIN={toolchain}/\n')
+          PY
+          echo "tools installed"
+
+      - name: Lay out workspace
+        run: |
+          set -euo pipefail
+          WS="$RUNNER_TEMP/iceland-ws"
+          mkdir -p "$WS/checkouts" "$WS/inputs/gpu-fw" "$WS/inputs/touch-fw"
+          mv "$GITHUB_WORKSPACE/board-src" "$WS/checkouts/UniXNU-iceland"
+          {
+            echo "WORKSPACE_ROOT=$WS"
+            echo "BOARD_DIR=$WS/checkouts/UniXNU-iceland"
+            echo "CORE_DIR=$WS/checkouts/UniXNU"
+            echo "SHENG_DIR=$WS/checkouts/UniXNU-sheng"
+            echo "SOC_DIR=$WS/checkouts/UniXNU-sm8850-common"
+            echo "UEFI_DIR=$RUNNER_TEMP/iceland-uefi"
+            echo "NATIVE_METAL_DIR=$WS/NativeMetal"
+            echo "UNIXNU_NATIVEMETAL_DIR=$WS/NativeMetal"
+            echo "UNIXNU_DEVICE=$WS/checkouts/UniXNU-iceland"
+            echo "UNIXNU_UEFI=$RUNNER_TEMP/iceland-uefi"
+            echo "INPUTS_DIR=$WS/inputs"
+            echo "SEED_PATH=$RUNNER_TEMP/iceland-seed/data.dbr"
+          } >> "$GITHUB_ENV"
+          echo "workspace: $WS"
+          df -h "$RUNNER_TEMP"
+
+      - name: Clone pinned sources and stage board overlays
+        run: |
+          set -euo pipefail
+          clone_pin() {
+            local dir="$1" url="$2" sha="$3"
+            rm -rf "$dir"; mkdir -p "$dir"
+            git -C "$dir" init -q
+            git -C "$dir" remote add origin "$url"
+            if ! git -C "$dir" fetch -q --depth 1 origin "$sha"; then
+              echo "shallow fetch of $sha failed for $url; retrying with a full fetch"
+              git -C "$dir" fetch -q origin
+            fi
+            git -C "$dir" checkout -q "$sha"
+            echo "pinned $(basename "$dir") @ $(git -C "$dir" rev-parse --short=12 HEAD)"
+          }
+          clone_pin "$CORE_DIR" https://github.com/UniXNU/UniXNU.git "$CORE_REF"
+          clone_pin "$SHENG_DIR" https://github.com/UniXNU/UniXNU-sheng.git "$SHENG_REF"
+          clone_pin "$UEFI_DIR" https://github.com/UniXNU/uefi-iceland.git "$UEFI_REF"
+          clone_pin "$NATIVE_METAL_DIR" https://github.com/zhangxucheng018/NativeMetal.git "$NATIVEMETAL_REF"
+          clone_pin "$SOC_DIR" https://github.com/Sunshineix/UniXNU-sm8850-common.git "$SOC_REF"
+
+          # uefi-iceland submodules at the commits pinned by 4972f097 (Mu_Basecore comes from the edk2 feed).
+          clone_pin "$UEFI_DIR/Common/Mu" https://github.com/microsoft/mu_plus.git b85fb3793c7a7b1991ceff8257912825025866a9
+          clone_pin "$UEFI_DIR/Common/Mu_OEM_Sample" https://github.com/microsoft/mu_oem_sample.git 8de23f4ae04866a0f4aa8d009f90d232c9bf42b6
+          clone_pin "$UEFI_DIR/Silicium-ACPI" https://github.com/Project-Silicium/Silicium-ACPI.git f9c8aff4433da4b5b04ef44d1fa2874b1f7181bd
+          clone_pin "$UEFI_DIR/Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl" https://github.com/openssl/openssl.git 67b5686b4419b4cb8caa502711c41815f5279751
+
+          git -C "$SHENG_DIR" submodule update --init --recursive -- \
+            drivers/Ath12kWifi drivers/ShengHidInput drivers/QcaBluetooth drivers/QcomDwc3 drivers/QcomIris
+          for attempt in 1 2 3; do
+            if python3 "$SHENG_DIR/drivers/QcomIris/tools/fetch-sources.py"; then break; fi
+            [ "$attempt" -eq 3 ] && { echo "::error::QcomIris fetch-sources failed"; exit 1; }
+            sleep 10
+          done
+
+          python3 "$BOARD_DIR/cloud/nativemetal/adapt-native-metal.py" "$NATIVE_METAL_DIR"
+
+          cp -R "$BOARD_DIR/cloud/soc-overlay/." "$SOC_DIR/"
+          cp -R "$BOARD_DIR/cloud/ath12k/package/wifi/ath12k-peach" "$BOARD_DIR/package/wifi/"
+          cp "$BOARD_DIR/cloud/ath12k/scripts/build-opd2513-ath12k-wifi.py" "$BOARD_DIR/scripts/"
+          echo "board overlays staged:"
+          ls "$SOC_DIR/patches/xnu-12377" "$BOARD_DIR/package/wifi/ath12k-peach" | head -30
+
+      - name: Strip clang warning flags removed in Xcode 26.6
+        run: |
+          python3 - "$CORE_DIR" "$SHENG_DIR" "$BOARD_DIR" <<'PY'
+          import ast, re, sys
+          from pathlib import Path
+          flags = ('-Wno-unnecessary-virtual-specifier', '-Wno-unused-but-set-global')
+          flag_alt = '|'.join(re.escape(f) for f in flags)
+          py_tuple_2_after = re.compile(rf"""(?<![A-Za-z0-9_.\]\)])\(\s*(['"])(?:{flag_alt})\1[ \t]*,[ \t\r\n]*([^,\[\]()\r\n]+?)[ \t\r\n]*\)""")
+          py_tuple_2_before = re.compile(rf"""(?<![A-Za-z0-9_.\]\)])\(\s*([^,\[\]()\r\n]+?)[ \t\r\n]*,[ \t\r\n]*(['"])(?:{flag_alt})\2[ \t\r\n]*\)""")
+          py_elem_after = re.compile(rf"""(['"])(?:{flag_alt})\1[ \t]*,[ \t]*(?:\r?\n[ \t]*)?""")
+          py_elem_before = re.compile(rf"""[ \t]*,[ \t]*(?:\r?\n[ \t]*)?(['"])(?:{flag_alt})\1""")
+          py_elem_solo = re.compile(rf"""(?<=\[)[ \t]*(['"])(?:{flag_alt})\1[ \t]*(?=\])|(?<=\()[ \t]*(['"])(?:{flag_alt})\2[ \t]*(?=\))""")
+          override_flag = re.compile(rf"""[ \t]*\+(?:{flag_alt})(?![A-Za-z0-9_-])""")
+          inline_flag = re.compile(rf"""[ \t]+(?:{flag_alt})(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_-])(?:{flag_alt})[ \t]+|(?<![A-Za-z0-9_-])(?:{flag_alt})(?![A-Za-z0-9_-])""")
+          for arg in sys.argv[1:]:
+              root = Path(arg)
+              for p in root.rglob('*'):
+                  if not p.is_file():
+                      continue
+                  if p.suffix not in ('.py', '.sh', '.toml', '.mk', '.txt', '.inc') and not p.name.endswith('_defconfig'):
+                      continue
+                  try:
+                      text = p.read_text(encoding='utf-8')
+                  except Exception:
+                      continue
+                  if not any(flag in text for flag in flags):
+                      continue
+                  new = text
+                  if p.suffix == '.py':
+                      new = py_tuple_2_after.sub(r'(\2,)', new)
+                      new = py_tuple_2_before.sub(r'(\1,)', new)
+                      new = py_elem_after.sub('', new)
+                      new = py_elem_before.sub('', new)
+                      new = py_elem_solo.sub('', new)
+                  new = override_flag.sub('', new)
+                  new = inline_flag.sub('', new)
+                  if new != text:
+                      if p.suffix == '.py':
+                          ast.parse(new, filename=str(p))
+                      p.write_text(new, encoding='utf-8')
+                      print('stripped', p)
+          PY
+
+      - name: Download and verify OPD2513 firmware blobs
+        run: |
+          set -euo pipefail
+          for rel in gpu-fw/gen80200_gmu.bin gpu-fw/gen80200_sqe.fw gpu-fw/gen80200_aqe.fw gpu-fw/gen80200_zap.mbn touch-fw/FW_NT36536_HUAXING.img; do
+            curl -fsSL --retry 5 -o "$INPUTS_DIR/$rel" "$FIRMWARE_BASE/$rel"
+          done
+          python3 - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          inputs = Path(os.environ['INPUTS_DIR'])
+          expected = {
+              'gpu-fw/gen80200_gmu.bin': '7e2f9381dbae6ba3eda632e51e07377a90a9549e2e164a033255ab4ecd431ba8',
+              'gpu-fw/gen80200_sqe.fw': '1f1c7bae8050a9910902ec42b3d741ff3a68bc21114dea966a502ade2a9b606d',
+              'gpu-fw/gen80200_aqe.fw': 'ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68',
+              'gpu-fw/gen80200_zap.mbn': '36ed0f27e04909bc961286041ae918fbf9f81e7d88381b6b87a1a3ccf12cb862',
+              'touch-fw/FW_NT36536_HUAXING.img': '768ffdf8731a3185b4bcca786422f748c235c97d762ca3f92be1d12e3876b20c',
+          }
+          for rel, want in expected.items():
+              p = inputs / rel
+              got = hashlib.sha256(p.read_bytes()).hexdigest()
+              if got != want:
+                  raise SystemExit(f'SHA-256 mismatch {rel}: {got} != {want}')
+              print(f'{rel}: {p.stat().st_size} bytes sha256 {got} OK')
+          PY
+
+      - name: Prebuild Ath12k Wi-Fi kernel objects
+        run: |
+          set -euo pipefail
+          out="$WORKSPACE_ROOT/ath12k-objs"
+          mkdir -p "$out"
+          PYTHONPATH="$CORE_DIR/scripts" CORE_DIR="$CORE_DIR" UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 \
+            python3 "$BOARD_DIR/scripts/build-opd2513-ath12k-wifi.py" "$SHENG_DIR/drivers/Ath12kWifi" "$out"
+          count=$(find "$out" -maxdepth 1 -name '*.o' | wc -l | tr -d ' ')
+          [ "$count" -gt 0 ] || { echo "::error::Ath12k prebuild produced no .o files"; exit 1; }
+          test -f "$out/build-report.json" || { echo "::error::Ath12k prebuild missing build-report.json"; exit 1; }
+          echo "ICELAND_ATH12K_OBJS_DIR=$out" >> "$GITHUB_ENV"
+          echo "compiled $count Ath12k objects"
+
+      - name: Configure board, fetch sources and IPSW members
+        run: |
+          set -euo pipefail
+          cd "$CORE_DIR"
+          ./unixnu defconfig iceland_macos_defconfig -D "$BOARD_DIR" --target DEBUG
+          ./unixnu fetch -D "$BOARD_DIR" --target DEBUG
+          ./unixnu ipsw fetch -D "$BOARD_DIR" --target DEBUG
+          ./unixnu status -D "$BOARD_DIR" --json > "$RUNNER_TEMP/status.json"
+          python3 - "$RUNNER_TEMP/status.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding='utf-8') as fh:
+              d = json.load(fh)
+          print('resolved patches:', len(d['patch_order']), 'modules:', len(d['modules']))
+          print('module cache:', d['output'])
+          PY
+          echo "--- config UUID ---"
+          grep -n 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID\|CONFIG_XNU_ARM64_16K_PAGES\|ICELAND_VM16K' "$CORE_DIR/out/iceland/macos-27.3-26C5035r/iceland_macos/.config"
+
+      - name: Stage Adreno740 ABI headers into the build tree
+        run: |
+          set -euo pipefail
+          TREE="$CORE_DIR/out/iceland/macos-27.3-26C5035r/iceland_macos/tree"
+          mkdir -p "$TREE/drivers"
+          rm -rf "$TREE/drivers/Adreno740"
+          cp -R "$CORE_DIR/drivers/Adreno740" "$TREE/drivers/Adreno740"
+          rm -rf "$TREE/drivers/Adreno740/.git"
+          test -f "$TREE/drivers/Adreno740/NativeAdrenoABI.h"
+          echo "staged $TREE/drivers/Adreno740"
+
+      - name: Create Data seed (128 GiB, fixed UUID)
+        run: |
+          set -euo pipefail
+          cd "$CORE_DIR"
+          mkdir -p "$(dirname "$SEED_PATH")"
+          rm -f "$SEED_PATH"
+          python3 - "$BOARD_DIR" "$RUNNER_TEMP/seed-info.json" <<'PY'
+          import json, os, sys
+          sys.path.insert(0, os.path.join(os.environ['CORE_DIR'], 'scripts'))
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(parser().parse_args(['status', '-D', sys.argv[1], '--json']))
+          os_image = Ipsw(ctx).disk_image('OS')
+          with open(sys.argv[2], 'w', encoding='utf-8') as fh:
+              json.dump({'os_image': str(os_image)}, fh)
+          PY
+          OS_IMAGE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["os_image"])' "$RUNNER_TEMP/seed-info.json")
+          echo "OS image: $OS_IMAGE"
+          test -f "$OS_IMAGE"
+          python3 - "$RUNNER_TEMP/account.json" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1], 'w', encoding='utf-8') as fh:
+              json.dump({'name': os.environ['UNIXNU_LAB_USER'], 'password': os.environ['UNIXNU_LAB_PASSWORD']}, fh)
+          PY
+          chmod 600 "$RUNNER_TEMP/account.json"
+          PYBIN="$(python3 -c 'import sys; print(sys.executable)')"
+          sudo -n "$PYBIN" scripts/make-macos-data-seed.py "$OS_IMAGE" "$SEED_PATH" \
+            --gib 128 --skip-setup --user-stdin --auto-login --volume-uuid "$DATA_VOLUME_UUID" \
+            < "$RUNNER_TEMP/account.json"
+          rm -f "$RUNNER_TEMP/account.json"
+          sudo -n chown "$(id -u):$(id -g)" "$SEED_PATH"
+          chmod 0644 "$SEED_PATH"
+          ls -lh "$SEED_PATH"
+
+      - name: Write unixnu.local.toml
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          core = Path(os.environ['CORE_DIR'])
+          cfg = {
+              'device': os.environ['BOARD_DIR'],
+              'uefi': os.environ['UEFI_DIR'],
+              'data_ramdisk': os.environ['SEED_PATH'],
+              'target': 'DEBUG',
+          }
+          lines = ['[build]'] + [f'{k} = {json.dumps(v)}' for k, v in cfg.items()]
+          (core / 'unixnu.local.toml').write_text('\n'.join(lines) + '\n')
+          PY
+          cat "$CORE_DIR/unixnu.local.toml"
+
+      - name: Build kernel, package, firmware, payload and boot image
+        run: |
+          set -euo pipefail
+          cd "$CORE_DIR"
+          rm -f "$CORE_DIR/out/iceland/macos-27.3-26C5035r/iceland_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"*
+          ./unixnu build kernel package firmware payload -D "$BOARD_DIR" --uefi "$UEFI_DIR" \
+            --data-ramdisk "$SEED_PATH" --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" --target DEBUG
+          ./unixnu bootimg -D "$BOARD_DIR" --uefi "$UEFI_DIR" --target DEBUG
+          python3 - "$BOARD_DIR" <<'PY'
+          import os, sys
+          sys.path.insert(0, os.path.join(os.environ['CORE_DIR'], 'scripts'))
+          from unixnu import feeds, patches, pipeline
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['status', '-D', sys.argv[1], '--json']))
+          modules = feeds.resolve(ctx)
+          if ctx.soc:
+              modules[('soc', ctx.soc.name)] = ctx.soc
+          order = patches.plan(ctx, modules)
+          files = pipeline.outputs(ctx)
+          manifest = pipeline.write_manifest(ctx, modules, order, files)
+          pipeline.verify(ctx, files, manifest)
+          print(f'verified manifest: {manifest}')
+          PY
+
+      - name: Stage artifacts
+        if: always()
+        run: |
+          set -euo pipefail
+          [ -n "${CORE_DIR:-}" ] || { echo "workspace was not laid out"; exit 0; }
+          STAGE="$RUNNER_TEMP/dist"
+          rm -rf "$STAGE"; mkdir -p "$STAGE/logs"
+          T="$CORE_DIR/out/iceland/macos-27.3-26C5035r/iceland_macos"
+          for f in boot/boot.img boot/boot.json payload/payload.img payload/payload.json \
+                   kernel/kernel.macho kernel/kernel.json kernel/kernel.map.json \
+                   package.manifest.json runtime/inputs.json runtime/generated.json runtime/data.dbr; do
+            if [ -f "$T/$f" ]; then cp "$T/$f" "$STAGE/$(basename "$f")"; fi
+          done
+          if [ -f "$T/.config" ]; then cp "$T/.config" "$STAGE/defconfig.resolved"; fi
+          if [ -f "$RUNNER_TEMP/status.json" ]; then cp "$RUNNER_TEMP/status.json" "$STAGE/status.json"; fi
+          if [ -f "$WORKSPACE_ROOT/ath12k-objs/build-report.json" ]; then cp "$WORKSPACE_ROOT/ath12k-objs/build-report.json" "$STAGE/ath12k-build-report.json"; fi
+          for f in tree/build/native-metal-plugin-macos27/bundle-receipt.json \
+                   tree/build/native-metal-plugin-macos27/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json; do
+            if [ -f "$T/$f" ]; then cp "$T/$f" "$STAGE/$(basename "$f")"; fi
+          done
+          FD="$UEFI_DIR/Build/icelandPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          if [ -f "$FD" ]; then cp "$FD" "$STAGE/"; fi
+          if [ -d "$T/logs" ]; then cp "$T"/logs/*.log "$STAGE/logs/" 2>/dev/null || true; fi
+          ls -la "$STAGE" || true
+          ls -la "$STAGE/logs" 2>/dev/null | head -20 || true
+          df -h / || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-v031-images-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist/
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: warn
